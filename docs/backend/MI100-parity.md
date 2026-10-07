@@ -341,6 +341,46 @@ Remaining gaps / next steps:
 - Head sizes 128 and 512 (Gemma 4 global layers) could reuse the structure (LDS limits: D=512 needs nbatch=32).
 - With the kernel the f16 copy (`GGML_HIP_FA_KV_F16`) is only left for D=256 cases the new kernel does not take; it can be removed once those are covered.
 
+### CDNA FA kernel: tuning and power limit (2026-10-07, A16)
+
+Landed (after fb2889b80):
+- 5fef34b8c: Q (the KQ B operand) in AGPRs, read by the MFMAs directly. The 32 freed VGPRs hold 8 K/V LDS reads in flight (was 1-2). Bit-identical results (KLD 0 vs base, Qwen3.8-27B, -c 4096, 5 chunks, ub 1024; base ub 512 vs base ub 1024: 0.000330, same for the new code).
+- 470ed91b2: the column max. (2 ds_bpermute and their latency at the end of the KQ phase) is only computed when some lane needs a rescale. Same results.
+
+FA op time, test-backend-ops perf, D=256 GQA 6, us, interleaved 2 rounds (fb2889b80 / 5fef34b8c / 470ed91b2):
+
+| K/V | nb | kv | base | Q in AGPRs | + lazy column max | |
+|---|---:|---:|---:|---:|---:|---:|
+| q8_0/q4_0 | 512 | 16384 | 2746 | 2683 | 2657 | -3.2% |
+| q8_0/q4_0 | 1024 | 16384 | 5465 | 5314 | 5261 | -3.7% |
+| q8_0/q4_0 | 2048 | 16384 | 11030 | 10694 | 10613 | -3.8% |
+| q8_0/q4_0 | 512 | 49152 | 7745 | 7513 | 7440 | -3.9% |
+| q8_0/q4_0 | 1024 | 49152 | 15745 | 15245 | 15084 | -4.2% |
+| q8_0/q4_0 | 2048 | 49152 | 31805 | 30722 | 30554 | -3.9% |
+| q8_0/q8_0 | 1024 | 16384 | 5652 | | 5311 | -6.0% |
+| f16/f16 | 1024 | 16384 | 5311 | | 4912 | -7.5% |
+| f16/f16 | 2048 | 16384 | 10691 | | 9908 | -7.3% |
+
+llama-bench Qwen3.8-27B UD-Q5_K_S, KV q8_0/q4_0, interleaved 2 rounds, t/s, fb2889b80 -> 470ed91b2: pp2048 @ d49152 (`-ub 2048 -b 2048`) 826.0 / 818.5 -> 828.2 / 826.1 (+0.6%), pp64 @ d49152 444.4 / 442.2 -> 445.2 / 444.8 (+0.3%), pp64 @ d16384, pp2048 @ d0, tg128 @ d0/d16384 within noise. Only 16 of the 65 layers use attention, so -4% FA time is <1% end-to-end.
+
+Findings:
+- Power limit: during the kernel the GPU runs at its 200 W power cap (hwmon `power1_cap` 200 W, `power1_cap_max` 290 W) with sclk 1029-1087 MHz instead of 1502 MHz. At ~1.05 GHz the MFMA peak is ~129 TFLOP/s, so the main kernel (5.03 ms = 82 TFLOP/s at nb=1024 kv=16384) is at ~64% of the reachable peak, not ~44%. A microbenchmark of the KQ loop (8 warps, same LDS layout, 8 reads in flight) reaches 87% MFMA utilization (at 1502 MHz nominal) with zero data and 65% with random data, same code; without the LDS reads 83% with random data. So the kernel is limited by energy, and after the MFMAs the LDS reads cost the most. Raising the power cap is a configuration decision for the user, not done here.
+- Kernel trace (nb=1024 kv=16384): main kernel 5032 us, `flash_attn_combine_results` 121 us (parallel_blocks 3), `flash_attn_mask_to_KV_max` 46 us.
+- Ablations (5fef34b8c, nb=1024 kv=16384, 5.27 ms, results not valid): no barriers 5.07, no global loads 5.04, both 4.68, no K/V conversion and stores 4.93, none of these three 4.16, also no softmax 3.84 ms.
+- KV split for nb=2048 (target from the section above): parallel_blocks 3 (chosen by launch_fattn) is the best of 1..6 for nb=1024/2048 and kv=16384/49152 (1: +6..10%, 2: +1..11%, 4: +1..6%, 5: +1..3%, 6: +4..8%). nb=2048 takes 2.01x the time of nb=1024, so the smaller gain at nb=2048 against the old path came from the old path scaling better, not from the split.
+
+Tried without gain:
+- The two warps of a SIMD do conversion and MFMAs of a phase in opposite order (one converts while the other uses the MFMA unit): one loop with a branch spills 40-80 VGPRs; one loop per order: 6.0 ms vs 5.30 (warps w/w+4) and 6.1 ms (w/w+1); conversion first for all warps 5.61 ms. Conversion after the MFMAs hides the MFMA latency before the softmax.
+- MFMAs of two LDS reads interleaved (no back-to-back MFMAs on the same accumulator): +1.6%.
+- `s_setprio` raised for the MFMA loops: +35%.
+- 6, 10, 12 LDS reads in flight instead of 8: +1.2%, +0.9%, +3%.
+- -KQ_max as initial KQ accumulator (saves 16 `v_sub` per tile): -0.2%, noise, not landed.
+- Upper bound for skipping all-zero mask tiles (mask loads always from the same L1-hot tile): -0.4%, not pursued.
+
+Next steps:
+- Measure at a higher power cap (up to 290 W); if the kernel scales with the clock, that is the largest lever.
+- Less energy per tile means fewer LDS bytes per MFMA, i.e. more Q columns per warp (32 columns need 128 accumulator AGPRs plus KQ accumulators, only with 1 warp per SIMD, which was slower so far), or a cheaper partial result combine (fused into the kernel, 2.3%).
+
 ### Speculative decoding cycle (2026-10-05, 415f9e2)
 
 Setup: the production llama-server command (Qwen3.8-27B UD-Q5_K_S, `-np 2 -c 262144 --kv-unified`, KV q8_0/q4_0, `-b 2048 -ub 1024`, temp 1.0 / top-p 0.95 / top-k 20, reasoning effort medium), port 8011. Prompts: five ggml-cuda source files plus an instruction to refactor one function (76,540 tokens), and a short version of the same task (2,608 tokens). Per setting: one warm-up request (prefill), then 3 requests with `max_tokens` 1024 on the cached prompt. "Cycle" = one verify step of the target model; ms per cycle = eval time / cycles. MTP draft time from the `draft-mtp` statistics (`dur g`).
