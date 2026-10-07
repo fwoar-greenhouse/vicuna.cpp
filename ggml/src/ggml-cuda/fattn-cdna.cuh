@@ -443,11 +443,13 @@ static __global__ void flash_attn_ext_cdna(
             for (int k = 1; k < 8*nh; ++k) {
                 KQ_max_new = fmaxf(KQ_max_new, s[k]);
             }
-            KQ_max_new = fmaxf(KQ_max_new, __shfl_xor(KQ_max_new, 16, 64));
-            KQ_max_new = fmaxf(KQ_max_new, __shfl_xor(KQ_max_new, 32, 64));
-            KQ_max_new += max_offset;
-            const bool rescale = KQ_max_new > KQ_max + max_slack;
-            if (__any(rescale)) {
+            // KQ_max is the same for the 4 lanes of a column, so a rescale is needed for some column iff the max. of a lane is too large.
+            //     Only then the max. of the columns is needed.
+            if (__any(KQ_max_new + max_offset > KQ_max + max_slack)) {
+                KQ_max_new = fmaxf(KQ_max_new, __shfl_xor(KQ_max_new, 16, 64));
+                KQ_max_new = fmaxf(KQ_max_new, __shfl_xor(KQ_max_new, 32, 64));
+                KQ_max_new += max_offset;
+                const bool rescale = KQ_max_new > KQ_max + max_slack;
                 const float KQ_max_scale = rescale ? __builtin_amdgcn_exp2f(KQ_max - KQ_max_new) : 1.0f;
                 KQ_max = rescale ? KQ_max_new : KQ_max;
                 KQ_sum *= KQ_max_scale;
