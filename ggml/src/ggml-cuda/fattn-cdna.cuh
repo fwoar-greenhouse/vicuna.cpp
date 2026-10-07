@@ -16,6 +16,8 @@ typedef _Float16 fattn_cdna_h8 __attribute__((ext_vector_type(8)));
 typedef float    fattn_cdna_f4 __attribute__((ext_vector_type(4)));
 
 static constexpr int fattn_cdna_nbatch = 64; // KV rows per tile.
+static constexpr int fattn_cdna_nbuf  = 8;  // LDS reads for the MFMA A matrices in flight.
+static constexpr int fattn_cdna_sched = 0x616; // VALU, SALU, VMEM, DS write, transcendental may cross the sched_barriers.
 
 typedef _Float16 fattn_cdna_h2 __attribute__((ext_vector_type(2)));
 
@@ -266,6 +268,8 @@ static __global__ void flash_attn_ext_cdna(
             tmp.z = col_ok ? tmp.z : 0.0f;
             tmp.w = col_ok ? tmp.w : 0.0f;
             Q_B[s] = fattn_cdna_h4{(_Float16) (qscale*tmp.x), (_Float16) (qscale*tmp.y), (_Float16) (qscale*tmp.z), (_Float16) (qscale*tmp.w)};
+            // Keep Q in AGPRs, the MFMAs can read them directly:
+            asm volatile("" : "=a"(Q_B[s]) : "0"(Q_B[s]));
         }
     }
 
@@ -395,27 +399,30 @@ static __global__ void flash_attn_ext_cdna(
                 KQ[h][1] = fattn_cdna_f4{0.0f, 0.0f, 0.0f, 0.0f};
             }
             {
-                // The K reads for p + 1 are issued before the MFMAs of p.
-                auto load_K_A = [&](const int p, fattn_cdna_h8 * K_A) {
+                // Read j (KQ tile hm = j % 4, values 32*p..+31 with p = j/4) is issued nbuf reads before its MFMAs.
+                //     The sched_barriers keep the order of the MFMAs and LDS reads, other instructions can move.
+                auto read_K_A = [&](const int j) {
+                    const int p  = j/4;
+                    const int hm = j%4;
                     const char * base = p % 2 == 0 ? K_A_even : K_A_odd;
-#pragma unroll
-                    for (int hm = 0; hm < 2*nh; ++hm) {
-                        K_A[hm] = *(const fattn_cdna_h8 *) (base + (32*(hm/2) + 4*(hm%2))*(2*D) + 64*p);
-                    }
+                    return *(const fattn_cdna_h8 *) (base + (32*(hm/2) + 4*(hm%2))*(2*D) + 64*p);
                 };
-                fattn_cdna_h8 K_A[2][2*nh];
-                load_K_A(0, K_A[0]);
+                fattn_cdna_h8 K_A[fattn_cdna_nbuf];
 #pragma unroll
-                for (int p = 0; p < D/32; ++p) {
-                    if (p + 1 < D/32) {
-                        load_K_A(p + 1, K_A[(p + 1) % 2]);
-                    }
+                for (int j = 0; j < fattn_cdna_nbuf; ++j) {
+                    K_A[j] = read_K_A(j);
+                }
 #pragma unroll
-                    for (int hm = 0; hm < 2*nh; ++hm) {
-                        const fattn_cdna_h8 a = K_A[p % 2][hm];
-                        KQ[hm/2][hm%2] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 0, 1, 2, 3), Q_B[2*p + 0], KQ[hm/2][hm%2], 0, 0, 0);
-                        KQ[hm/2][hm%2] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 4, 5, 6, 7), Q_B[2*p + 1], KQ[hm/2][hm%2], 0, 0, 0);
+                for (int j = 0; j < D/8; ++j) {
+                    const int p  = j/4;
+                    const int hm = j%4;
+                    const fattn_cdna_h8 a = K_A[j % fattn_cdna_nbuf];
+                    KQ[hm/2][hm%2] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 0, 1, 2, 3), Q_B[2*p + 0], KQ[hm/2][hm%2], 0, 0, 0);
+                    KQ[hm/2][hm%2] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 4, 5, 6, 7), Q_B[2*p + 1], KQ[hm/2][hm%2], 0, 0, 0);
+                    if (j + fattn_cdna_nbuf < D/8) {
+                        K_A[j % fattn_cdna_nbuf] = read_K_A(j + fattn_cdna_nbuf);
                     }
+                    __builtin_amdgcn_sched_barrier(fattn_cdna_sched);
                 }
             }
 
@@ -463,26 +470,26 @@ static __global__ void flash_attn_ext_cdna(
             load_mask(it_next, rM);
 
             {
-                // The V reads for tile t + 1 are issued before the MFMAs of tile t.
-                fattn_cdna_h8 V_A8[2][nh];
+                // Read j: VKQ tile t = j/2, KV rows of half h = j % 2.
+                auto read_V_A = [&](const int j) {
+                    return *(const fattn_cdna_h8 *) (V_A[j % 2] + (j/2)*16*(2*nbatch));
+                };
+                fattn_cdna_h8 V_A8[fattn_cdna_nbuf];
 #pragma unroll
-                for (int h = 0; h < nh; ++h) {
-                    V_A8[0][h] = *(const fattn_cdna_h8 *) (V_A[h]);
+                for (int j = 0; j < fattn_cdna_nbuf; ++j) {
+                    V_A8[j] = read_V_A(j);
                 }
 #pragma unroll
-                for (int t = 0; t < D/16; ++t) {
-                    if (t + 1 < D/16) {
-#pragma unroll
-                        for (int h = 0; h < nh; ++h) {
-                            V_A8[(t + 1) % 2][h] = *(const fattn_cdna_h8 *) (V_A[h] + (t + 1)*16*(2*nbatch));
-                        }
+                for (int j = 0; j < 2*(D/16); ++j) {
+                    const int t = j/2;
+                    const int h = j%2;
+                    const fattn_cdna_h8 a = V_A8[j % fattn_cdna_nbuf];
+                    VKQ[t] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 0, 1, 2, 3), P_B[h][0], VKQ[t], 0, 0, 0);
+                    VKQ[t] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 4, 5, 6, 7), P_B[h][1], VKQ[t], 0, 0, 0);
+                    if (j + fattn_cdna_nbuf < 2*(D/16)) {
+                        V_A8[j % fattn_cdna_nbuf] = read_V_A(j + fattn_cdna_nbuf);
                     }
-#pragma unroll
-                    for (int h = 0; h < nh; ++h) {
-                        const fattn_cdna_h8 a = V_A8[t % 2][h];
-                        VKQ[t] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 0, 1, 2, 3), P_B[h][0], VKQ[t], 0, 0, 0);
-                        VKQ[t] = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_shufflevector(a, a, 4, 5, 6, 7), P_B[h][1], VKQ[t], 0, 0, 0);
-                    }
+                    __builtin_amdgcn_sched_barrier(fattn_cdna_sched);
                 }
             }
 
