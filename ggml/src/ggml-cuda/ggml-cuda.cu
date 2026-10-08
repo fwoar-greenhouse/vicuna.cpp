@@ -73,6 +73,9 @@
 #include "ggml-cuda/repack.cuh"
 #include "ggml.h"
 
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -4955,8 +4958,104 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// Temperatures, power and clocks of a device from its amdgpu hwmon directory in sysfs, as text for the
+// GGML_HIP_POOL_STATS line ("" if unavailable). Reading sysfs needs no privileges.
+static std::string ggml_cuda_sensor_text(int device) {
+#if defined(__linux__)
+    static std::mutex mutex;
+    static std::unordered_map<int, std::string> hwmon_dirs; // device -> hwmon directory, "" if none
+
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = hwmon_dirs.find(device);
+        if (it == hwmon_dirs.end()) {
+            char bus_id[32] = {};
+            if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), ggml_cuda_get_physical_device(device)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                bus_id[0] = 0;
+            }
+            for (char & c : bus_id) {
+                c = (char) tolower((unsigned char) c);
+            }
+            std::string found;
+            if (bus_id[0]) {
+                const std::string base = std::string("/sys/bus/pci/devices/") + bus_id + "/hwmon";
+                if (DIR * d = opendir(base.c_str())) {
+                    while (const dirent * e = readdir(d)) {
+                        if (strncmp(e->d_name, "hwmon", 5) == 0) {
+                            found = base + "/" + e->d_name;
+                            break;
+                        }
+                    }
+                    closedir(d);
+                }
+            }
+            it = hwmon_dirs.emplace(device, found).first;
+        }
+        dir = it->second;
+    }
+    if (dir.empty()) {
+        return "";
+    }
+
+    auto read_text = [&](const std::string & name) -> std::string {
+        std::string v;
+        if (FILE * f = fopen((dir + "/" + name).c_str(), "r")) {
+            char buf[64] = {};
+            if (fgets(buf, sizeof(buf), f)) {
+                v = buf;
+                while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) {
+                    v.pop_back();
+                }
+            }
+            fclose(f);
+        }
+        return v;
+    };
+    auto read_num = [&](const std::string & name) -> double {
+        const std::string v = read_text(name);
+        return v.empty() ? -1.0 : atof(v.c_str());
+    };
+
+    std::string out = " | sensors:";
+    char buf[64];
+    for (int i = 1; i <= 8; ++i) { // temps by label: edge, junction, mem (degrees C)
+        const std::string label = read_text("temp" + std::to_string(i) + "_label");
+        const double      t     = read_num ("temp" + std::to_string(i) + "_input");
+        if (label.empty() || t < 0) {
+            continue;
+        }
+        snprintf(buf, sizeof(buf), " %s %.0f C,", label.c_str(), t / 1000.0);
+        out += buf;
+    }
+    const double power = read_num("power1_average"); // microwatts
+    const double cap   = read_num("power1_cap");
+    if (power >= 0) {
+        snprintf(buf, sizeof(buf), " %.0f W (cap %.0f W),", power / 1e6, cap / 1e6);
+        out += buf;
+    }
+    for (int i = 1; i <= 2; ++i) { // clocks by label: sclk, mclk (Hz)
+        const std::string label = read_text("freq" + std::to_string(i) + "_label");
+        const double      hz    = read_num ("freq" + std::to_string(i) + "_input");
+        if (label.empty() || hz < 0) {
+            continue;
+        }
+        snprintf(buf, sizeof(buf), " %s %.0f MHz,", label.c_str(), hz / 1e6);
+        out += buf;
+    }
+    if (!out.empty() && out.back() == ',') {
+        out.pop_back();
+    }
+    return out == " | sensors:" ? "" : out;
+#else
+    GGML_UNUSED(device);
+    return "";
+#endif
+}
+
 // GGML_HIP_POOL_STATS=<seconds>: every <seconds>, log the device memory use and the memory pools of
-// this backend context. Pools keep freed buffers cached, so this shows where device memory goes.
+// this backend context, and the device's temperatures, power and clocks. Pools keep freed buffers cached, so this\n// shows where device memory goes.
 static void ggml_cuda_log_pool_stats(ggml_backend_cuda_context * cuda_ctx) {
     static const int64_t interval_us = [] {
         const char * env = getenv("GGML_HIP_POOL_STATS");
@@ -4995,9 +5094,10 @@ static void ggml_cuda_log_pool_stats(ggml_backend_cuda_context * cuda_ctx) {
 #ifdef USE_CUDA_GRAPH
     n_graphs = cuda_ctx->cuda_graphs.size();
 #endif
-    GGML_LOG_INFO("%s: ctx %p device %d: used %.1f of %.1f MiB, pools %.1f MiB (%.1f MiB cached), %zu graphs%s\n",
+    const std::string sensors = ggml_cuda_sensor_text(cuda_ctx->device);
+    GGML_LOG_INFO("%s: ctx %p device %d: used %.1f of %.1f MiB, pools %.1f MiB (%.1f MiB cached), %zu graphs%s%s\n",
                   __func__, (void *) cuda_ctx, cuda_ctx->device, (mem_total - mem_free)/1048576.0, mem_total/1048576.0,
-                  sum_reserved/1048576.0, sum_cached/1048576.0, n_graphs, pools.c_str());
+                  sum_reserved/1048576.0, sum_cached/1048576.0, n_graphs, pools.c_str(), sensors.c_str());
 }
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
