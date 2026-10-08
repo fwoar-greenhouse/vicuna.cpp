@@ -364,7 +364,7 @@ FA op time, test-backend-ops perf, D=256 GQA 6, us, interleaved 2 rounds (fb2889
 llama-bench Qwen3.8-27B UD-Q5_K_S, KV q8_0/q4_0, interleaved 2 rounds, t/s, fb2889b80 -> 470ed91b2: pp2048 @ d49152 (`-ub 2048 -b 2048`) 826.0 / 818.5 -> 828.2 / 826.1 (+0.6%), pp64 @ d49152 444.4 / 442.2 -> 445.2 / 444.8 (+0.3%), pp64 @ d16384, pp2048 @ d0, tg128 @ d0/d16384 within noise. Only 16 of the 65 layers use attention, so -4% FA time is <1% end-to-end.
 
 Findings:
-- Power limit: during the kernel the GPU runs at its 200 W power cap (hwmon `power1_cap` 200 W, `power1_cap_max` 290 W) with sclk 1029-1087 MHz instead of 1502 MHz. At ~1.05 GHz the MFMA peak is ~129 TFLOP/s, so the main kernel (5.03 ms = 82 TFLOP/s at nb=1024 kv=16384) is at ~64% of the reachable peak, not ~44%. A microbenchmark of the KQ loop (8 warps, same LDS layout, 8 reads in flight) reaches 87% MFMA utilization (at 1502 MHz nominal) with zero data and 65% with random data, same code; without the LDS reads 83% with random data. So the kernel is limited by energy, and after the MFMAs the LDS reads cost the most. Raising the power cap is a configuration decision for the user, not done here.
+- Power limit: during the kernel the GPU runs at its 200 W power cap (hwmon `power1_cap` 200 W, `power1_cap_max` 290 W) with sclk 1029-1087 MHz instead of 1502 MHz. At ~1.05 GHz the MFMA peak is ~129 TFLOP/s, so the main kernel (5.03 ms = 82 TFLOP/s at nb=1024 kv=16384) is at ~64% of the reachable peak, not ~44%. A microbenchmark of the KQ loop (8 warps, same LDS layout, 8 reads in flight) reaches 87% MFMA utilization (at 1502 MHz nominal) with zero data and 65% with random data, same code; without the LDS reads 83% with random data. So the kernel is limited by energy, and after the MFMAs the LDS reads cost the most. The 200 W cap is deliberate (srv2's cooling is not adequate for the card's 290 W default) and stays: compute-bound kernels on this machine should be optimized for energy per unit of work and benchmarked under the cap.
 - Kernel trace (nb=1024 kv=16384): main kernel 5032 us, `flash_attn_combine_results` 121 us (parallel_blocks 3), `flash_attn_mask_to_KV_max` 46 us.
 - Ablations (5fef34b8c, nb=1024 kv=16384, 5.27 ms, results not valid): no barriers 5.07, no global loads 5.04, both 4.68, no K/V conversion and stores 4.93, none of these three 4.16, also no softmax 3.84 ms.
 - KV split for nb=2048 (target from the section above): parallel_blocks 3 (chosen by launch_fattn) is the best of 1..6 for nb=1024/2048 and kv=16384/49152 (1: +6..10%, 2: +1..11%, 4: +1..6%, 5: +1..3%, 6: +4..8%). nb=2048 takes 2.01x the time of nb=1024, so the smaller gain at nb=2048 against the old path came from the old path scaling better, not from the split.
@@ -378,7 +378,7 @@ Tried without gain:
 - Upper bound for skipping all-zero mask tiles (mask loads always from the same L1-hot tile): -0.4%, not pursued.
 
 Next steps:
-- Measure at a higher power cap (up to 290 W); if the kernel scales with the clock, that is the largest lever.
+- Not an option on srv2: a higher power cap (the 200 W cap is deliberate, see above). Instead, less energy per tile: fewer LDS bytes per MFMA (more Q columns per warp), less VALU work.
 - Less energy per tile means fewer LDS bytes per MFMA, i.e. more Q columns per warp (32 columns need 128 accumulator AGPRs plus KQ accumulators, only with 1 warp per SIMD, which was slower so far), or a cheaper partial result combine (fused into the kernel, 2.3%).
 
 ### Speculative decoding cycle (2026-10-05, 415f9e2)
