@@ -148,6 +148,14 @@ effectiveStdenv.mkDerivation (finalAttrs: {
     npmDeps = importNpmLock.buildNodeModules {
       npmRoot = ../../tools/ui;
       inherit nodejs;
+      # npm only unpacks `file:` deps whose path ends in .tgz/.tar.gz; the
+      # codeload URL for llama-brand has no extension, so name the fetch
+      # explicitly or npm symlinks the raw tarball as if it were a directory.
+      # buildNodeModules doesn't forward fetcherOpts, so override npmDeps.
+      derivationArgs.npmDeps = importNpmLock {
+        npmRoot = ../../tools/ui;
+        fetcherOpts."node_modules/llama-brand".name = "llama-brand.tgz";
+      };
     };
 
     installPhase = ''

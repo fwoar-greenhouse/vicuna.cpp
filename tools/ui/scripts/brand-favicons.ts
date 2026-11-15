@@ -1,5 +1,5 @@
 import { FAVICON_PATHS } from '../src/lib/constants/pwa.constants';
-import { copyFileSync, mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,7 @@ export function writeBrandFavicons(outDir: string = DEFAULT_OUT_DIR): void {
 	mkdirSync(outDir, { recursive: true });
 
 	for (const [fileName, specifier] of Object.entries(BRAND_FAVICONS)) {
-		copyFileSync(require.resolve(specifier), resolve(outDir, fileName));
+		// Copy contents, not mode: the source may be read-only (e.g. a Nix store path).
+		writeFileSync(resolve(outDir, fileName), readFileSync(require.resolve(specifier)));
 	}
 }
