@@ -406,6 +406,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    // no kernel reads K/V through kv_rows
+    if (dst->src[5]) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // 192 and 320 satisfy % 64 == 0 but have no vec instance (DKQ != DV).
     const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && Q->ne[0] != 320 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
