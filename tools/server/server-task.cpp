@@ -1781,6 +1781,22 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_bytes",
             "Disk prompt cache: Size of the directory in bytes",
             (double) cache_disk.size
+        }, {
+            "prompt_cache_ram_entries",
+            "RAM prompt cache: Number of cached prompts in memory",
+            (double) cache_ram_entries
+        }, {
+            "prompt_cache_ram_bytes",
+            "RAM prompt cache: Memory used by cached prompts in bytes",
+            (double) cache_ram_bytes
+        }, {
+            "prompt_cache_ram_limit_bytes",
+            "RAM prompt cache: Configured memory limit in bytes",
+            (double) cache_ram_limit_bytes
+        }, {
+            "prompt_cache_ram_tokens",
+            "RAM prompt cache: Total tokens across cached prompts",
+            (double) cache_ram_tokens
         },
     };
 

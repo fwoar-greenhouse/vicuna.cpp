@@ -383,3 +383,6 @@ export { groupModelFamilies, modelFamilyKey, type ModelFamilyGroup } from './mod
 
 // Svelte actions
 export { nearViewport } from './near-viewport';
+
+// Prometheus metrics parsing
+export { buildDashboardMetricsSnapshot, parsePrometheusText } from './prometheus';

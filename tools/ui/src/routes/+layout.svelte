@@ -10,6 +10,7 @@
 	import {
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
+		DASHBOARD_ROUTE_ID,
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
@@ -172,6 +173,7 @@
 			if (
 				(page.route.id === '/(chat)' ||
 					page.route.id === '/(chat)/chat/[id]' ||
+					page.route.id === DASHBOARD_ROUTE_ID ||
 					page.route.id === MODELS_ROUTE_ID) &&
 				page.status !== 401 &&
 				page.status !== 403

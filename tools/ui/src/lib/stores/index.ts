@@ -49,6 +49,7 @@ export { modelsDiscoverStore } from './models-discover/index.svelte';
 
 // SERVER
 export { serverStore } from './server.svelte';
+export { dashboardStore } from './dashboard.svelte';
 
 // UI / LAYOUT
 export { uiStore } from './ui.svelte';

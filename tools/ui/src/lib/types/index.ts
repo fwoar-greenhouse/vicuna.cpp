@@ -21,6 +21,9 @@ export type {
 	ApiModelsDownloadResponse,
 	ApiModelDetails,
 	ApiLlamaCppServerProps,
+	ApiServerMemory,
+	ApiServerMemoryDevice,
+	ApiSlotTimings,
 	ApiChatCompletionRequest,
 	ApiChatCompletionToolCallFunctionDelta,
 	ApiChatCompletionToolCallDelta,
@@ -255,3 +258,15 @@ export type { ReasoningEffortLevel } from './reasoning';
 
 // Splash
 export type { SplashDimensions } from './splash';
+
+// Dashboard
+export type {
+	DashboardEndpointSupport,
+	DashboardHealthStatus,
+	DashboardMetricsSnapshot,
+	DashboardModelMemorySummary,
+	DashboardSample,
+	DashboardSlotNextToken,
+	DashboardSnapshot,
+	PrometheusMetricSeries
+} from './dashboard';

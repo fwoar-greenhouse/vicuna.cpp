@@ -4,6 +4,7 @@
  */
 
 import {
+	Activity as DashboardIcon,
 	CircleAlert as LoadFailedIcon,
 	Compass as DiscoverIcon,
 	Eject as UnloadIcon,
@@ -46,6 +47,9 @@ export const DEFAULT_FILE_ICON = FileIcon;
 
 /** The mark for a model, wherever one is listed. */
 export const MODEL_ICON = ModelIcon;
+
+/** The mark for the live server dashboard. */
+export const DASHBOARD_ICON = DashboardIcon;
 
 /** The mark for the Discover Models surface and its entry points. */
 export const DISCOVER_ICON = DiscoverIcon;

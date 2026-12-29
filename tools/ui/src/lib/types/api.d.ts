@@ -218,6 +218,35 @@ export interface ApiModelDetails {
 	};
 }
 
+export interface ApiServerMemoryDevice {
+	compute: number;
+	context: number;
+	free?: number;
+	kind: 'device' | 'host' | 'buffer_type' | string;
+	model: number;
+	name: string;
+	total?: number;
+}
+
+export interface ApiServerMemory {
+	devices: ApiServerMemoryDevice[];
+	n_ctx: number;
+}
+
+export interface ApiSlotTimings {
+	cache_n?: number;
+	draft_n?: number;
+	draft_n_accepted?: number;
+	predicted_ms?: number;
+	predicted_n?: number;
+	predicted_per_second?: number;
+	predicted_per_token_ms?: number;
+	prompt_ms?: number;
+	prompt_n?: number;
+	prompt_per_second?: number;
+	prompt_per_token_ms?: number;
+}
+
 export interface ApiLlamaCppServerProps {
 	default_generation_settings: {
 		id: number;
@@ -286,7 +315,20 @@ export interface ApiLlamaCppServerProps {
 		};
 	};
 	total_slots: number;
+	model_alias?: string;
+	model_ftype?: string;
+	model_n_ctx_train?: number;
+	model_n_params?: number;
 	model_path: string;
+	model_size?: number;
+	n_batch?: number;
+	n_ctx_total?: number;
+	n_ubatch?: number;
+	endpoint_metrics?: boolean;
+	endpoint_props?: boolean;
+	endpoint_slots?: boolean;
+	is_sleeping?: boolean;
+	memory?: ApiServerMemory;
 	role: ServerRole;
 	modalities: {
 		vision: boolean;
@@ -413,11 +455,22 @@ export interface ApiChatCompletionResponse {
 
 export interface ApiSlotData {
 	id: number;
-	id_task: number;
+	id_slot_donor?: number;
+	id_task?: number;
+	n_checkpoints?: number;
 	n_ctx: number;
+	n_prompt_tokens?: number;
+	n_prompt_tokens_cache?: number;
+	n_prompt_tokens_processed?: number;
+	n_tokens_cached?: number;
+	n_tokens_donor?: number;
+	shares_cells?: boolean;
 	speculative: boolean;
+	state?: string;
+	t_last_used?: number;
+	timings?: ApiSlotTimings;
 	is_processing: boolean;
-	params: {
+	params?: {
 		n_predict: number;
 		seed: number;
 		temperature: number;
@@ -461,12 +514,19 @@ export interface ApiSlotData {
 		post_sampling_probs: boolean;
 		lora: Array<{ name: string; scale: number }>;
 	};
-	next_token: {
-		has_next_token: boolean;
-		has_new_line: boolean;
-		n_remain: number;
-		n_decoded: number;
-	};
+	next_token?:
+		| {
+				has_next_token: boolean;
+				has_new_line: boolean;
+				n_remain: number;
+				n_decoded: number;
+		  }
+		| Array<{
+				has_next_token: boolean;
+				has_new_line: boolean;
+				n_remain: number;
+				n_decoded: number;
+		  }>;
 }
 
 export interface ApiProcessingState {

@@ -640,6 +640,12 @@ struct server_task_result_metrics : server_task_result {
     // all zeros when the disk prompt cache is disabled
     server_prompt_cache_disk_stats cache_disk;
 
+    // RAM prompt cache stats (all zeros when disabled)
+    size_t cache_ram_entries     = 0;
+    size_t cache_ram_bytes       = 0;
+    size_t cache_ram_limit_bytes = 0;
+    size_t cache_ram_tokens      = 0;
+
     virtual json to_json() override;
 
     struct metric_item {

@@ -149,6 +149,19 @@ enum slot_state {
     SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
+static const char * slot_state_to_str(slot_state s) {
+    switch (s) {
+        case SLOT_STATE_IDLE:              return "idle";
+        case SLOT_STATE_WAIT_OTHER:        return "wait_other";
+        case SLOT_STATE_STARTED:           return "started";
+        case SLOT_STATE_PROCESSING_PROMPT: return "processing_prompt";
+        case SLOT_STATE_DONE_PROMPT:       return "done_prompt";
+        case SLOT_STATE_GENERATING:        return "generating";
+        case SLOT_STATE_PREEMPTED:         return "preempted";
+    }
+    return "unknown";
+}
+
 struct server_slot; // forward declaration
 
 struct server_mbatch {
@@ -972,11 +985,21 @@ struct server_slot {
         json res;
 
         res = {
-            {"id",            id},
-            {"n_ctx",         n_ctx},
-            {"speculative",   can_speculate()},
-            {"is_processing", is_processing()},
+            {"id",              id},
+            {"n_ctx",           n_ctx},
+            {"speculative",     can_speculate()},
+            {"is_processing",   is_processing()},
+            {"state",           slot_state_to_str(state)},
+            {"n_tokens_cached", (int32_t) prompt.tokens.size()},
+            {"n_checkpoints",   (int32_t) prompt.checkpoints.size()},
+            {"shares_cells",    shares_cells},
+            {"t_last_used",     t_last_used},
         };
+
+        if (id_slot_donor >= 0) {
+            res["id_slot_donor"]  = id_slot_donor;
+            res["n_tokens_donor"] = n_tokens_donor;
+        }
 
         const auto & ptask = task ? task : task_prev;
 
@@ -994,6 +1017,10 @@ struct server_slot {
                     {"n_decoded",      stats.n_gen},
                 }
             });
+
+            if (stats.is_set()) {
+                res["timings"] = stats.to_json();
+            }
 
             if (!only_metrics) {
                 res["prompt"] = ptask->tokens.detokenize(ctx_tgt, true);
@@ -3566,8 +3593,14 @@ private:
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
 
-                    if (prompt_cache && prompt_cache->disk) {
-                        res->cache_disk = prompt_cache->disk->get_stats();
+                    if (prompt_cache) {
+                        res->cache_ram_entries     = prompt_cache->states.size();
+                        res->cache_ram_bytes       = prompt_cache->size();
+                        res->cache_ram_limit_bytes = prompt_cache->limit_size;
+                        res->cache_ram_tokens      = prompt_cache->n_tokens();
+                        if (prompt_cache->disk) {
+                            res->cache_disk = prompt_cache->disk->get_stats();
+                        }
                     }
 
                     if (task.metrics_reset_bucket) {
@@ -5746,6 +5779,32 @@ server_context_meta server_context::get_meta() const {
         }
     }
 
+    json mem_devs = json::array();
+    for (const auto & row : common_memory_breakdown_rows(impl->ctx_tgt)) {
+        const char * kind = "buffer_type";
+        switch (row.kind) {
+            case common_memory_breakdown_row::DEVICE:      kind = "device";      break;
+            case common_memory_breakdown_row::HOST:        kind = "host";        break;
+            case common_memory_breakdown_row::BUFFER_TYPE: kind = "buffer_type"; break;
+        }
+        json jd = {
+            {"kind",    kind},
+            {"name",    row.name},
+            {"model",   row.model},
+            {"context", row.context},
+            {"compute", row.compute},
+        };
+        if (row.kind == common_memory_breakdown_row::DEVICE) {
+            jd["total"] = row.total;
+            jd["free"]  = row.free;
+        }
+        mem_devs.push_back(std::move(jd));
+    }
+    json memory = {
+        {"n_ctx",   llama_n_ctx(impl->ctx_tgt)},
+        {"devices", std::move(mem_devs)},
+    };
+
     return server_context_meta {
         /* build_info              */ std::string(llama_build_info()),
         /* model_name              */ impl->model_name,
@@ -5787,6 +5846,9 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+        /* n_ctx_total             */ (int32_t) llama_n_ctx(impl->ctx_tgt),
+        /* n_batch                 */ (int32_t) llama_n_batch(impl->ctx_tgt),
+        /* memory                  */ std::move(memory),
     };
 }
 
@@ -6217,6 +6279,13 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
+        { "model_n_params",              meta.model_n_params },
+        { "model_size",                  meta.model_size },
+        { "model_n_ctx_train",           meta.model_n_ctx_train },
+        { "n_ctx_total",                 meta.n_ctx_total },
+        { "n_batch",                     meta.n_batch },
+        { "n_ubatch",                    meta.n_ubatch },
+        { "memory",                      meta.memory },
         { "modalities",                  json {
             {"vision", meta.has_inp_image},
             {"video",  meta.has_inp_video},
@@ -6299,6 +6368,9 @@ void server_routes::init_routes() {
             return res;
         }
 
+        const std::string reset_param = req.get_param("reset");
+        const bool reset_bucket = reset_param != "false" && reset_param != "0";
+
         // render response using cached_metrics
         auto use_cached_metrics = [&]() {
             std::unique_lock<std::mutex> lock(mutex_cache);
@@ -6308,9 +6380,11 @@ void server_routes::init_routes() {
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
             res->data = tmp.to_metrics();
-            // the gauges are averaged over the window between two scrapes
-            cached_metrics.reset_bucket();
-            should_reset_buckets = true;
+            if (reset_bucket) {
+                // the gauges are averaged over the window between two scrapes
+                cached_metrics.reset_bucket();
+                should_reset_buckets = true;
+            }
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -6322,7 +6396,7 @@ void server_routes::init_routes() {
                 server_task task(SERVER_TASK_TYPE_METRICS);
                 task.id = res->rd.get_new_id();
                 // the gauges are averaged over the window between two scrapes
-                task.metrics_reset_bucket = true;
+                task.metrics_reset_bucket = reset_bucket;
                 res->rd.post_task(std::move(task), true); // high-priority task
             }
 
