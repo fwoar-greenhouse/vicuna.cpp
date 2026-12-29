@@ -6,7 +6,6 @@
 #include <string>
 #include <unordered_set>
 #include <list>
-#include <memory>
 #include <map>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
@@ -50,7 +49,10 @@ enum stop_type {
     STOP_TYPE_NONE,
     STOP_TYPE_EOS,
     STOP_TYPE_WORD,
-    STOP_TYPE_LIMIT,
+    STOP_TYPE_LIMIT_TOKEN,       // Output token budget exhausted.
+    STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
+    STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
+    STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
 };
 
 enum server_control_action {
@@ -147,6 +149,9 @@ struct task_result_state {
     bool thinking_block_started = false;
     bool text_block_started = false;
 
+    // transcriptions API: true if a non-space char was sent
+    bool asr_text_started = false;
+
     // for OpenAI Responses streaming API
     bool oai_resp_created = false;
     const std::string oai_resp_id;
@@ -210,6 +215,7 @@ struct server_task {
     struct decision {
         std::vector<llama_token> labels;       // logits of these tokens, at the last prompt token
         std::vector<int32_t>     label_groups; // if set, number of labels per output, the output is their max
+        std::vector<int32_t>     label_pos;    // if set, prompt position of each output, else the last token
         std::vector<int32_t>     markers;      // embeddings[column] at these prompt positions
         int32_t                  column = 0;
         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
@@ -226,20 +232,30 @@ struct server_task {
             for (const int32_t marker : markers) {
                 pos = pos < 0 ? marker : std::min(pos, marker);
             }
-            for (size_t i = 0; i < order.size(); i++) {
-                if (order[i] != 0) {
+            for (size_t i = 0; i < span.size(); i++) {
+                if (span[i] != 0) {
                     return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
                 }
             }
             return pos;
         }
 
-        // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
-        // the scores are the first n_scores rows of the embeddings
-        std::vector<int32_t> order;
-        int32_t              n_scores = 0;
+        // joint head: span id of each prompt token, see llama_batch_ext_set_pool_span()
+        std::vector<int32_t> span;
+        // llama_pool_span_type of span k at index k - 1
+        std::vector<int32_t> span_types;
+
+        // one value per prompt token, see llama_batch_ext_set_attn_scope()
+        std::vector<int32_t> attn_scope;
     };
     decision decision;
+
+    // used by SERVER_TASK_TYPE_EMBEDDING with pool_groups
+    struct pool {
+        std::vector<int32_t>              span;   // span id of each prompt token, 0 = none, see llama_batch_ext_set_pool_span()
+        std::vector<std::vector<int32_t>> groups; // span ids of each output
+    };
+    pool pool;
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
@@ -261,7 +277,7 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.order.empty() || decision.pooled;
+                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
             default:
                 return false;
         }
@@ -509,6 +525,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
     bool text_block_started     = false;
+    bool asr_text_started       = false;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;
@@ -620,6 +637,9 @@ struct server_task_result_metrics : server_task_result {
 
     server_metrics metrics;
 
+    // all zeros when the disk prompt cache is disabled
+    server_prompt_cache_disk_stats cache_disk;
+
     virtual json to_json() override;
 
     struct metric_item {
@@ -684,102 +704,6 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
-};
-
-struct server_prompt {
-    server_tokens tokens;
-
-    // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
-    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
-
-    void clear() {
-        tokens.clear();
-        checkpoints.clear();
-    }
-
-    int n_tokens() const {
-        return tokens.size();
-    }
-
-    server_prompt clone() const {
-        return server_prompt {
-            tokens.clone(),
-            checkpoints,
-        };
-    }
-};
-
-struct server_prompt_data {
-    common_state_data main;
-    common_state_data drft;
-
-    size_t size() const {
-        return main.size() + drft.size();
-    }
-};
-
-struct server_prompt_cache_state {
-    server_prompt prompt;
-    server_prompt_data data;
-
-    // checkpoints shared with other entries or a slot are counted in full by each holder
-    size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt->size();
-        }
-
-        return res;
-    }
-};
-
-// Timings of one prompt cache update: saving the old slot state, loading a cached state for the new
-// prompt, and eviction. Logged by the server so slow updates can be broken down.
-struct server_prompt_cache_timings {
-    double t_size_ms    = 0.0; // llama_state_seq_get_size_ext for target and draft
-    double t_alloc_ms   = 0.0; // cache entry: host vectors, token copies, eviction to make room
-    double t_get_tgt_ms = 0.0; // target state, device to host
-    double t_get_dft_ms = 0.0; // draft state, device to host
-    size_t n_get_tgt    = 0;
-    size_t n_get_dft    = 0;
-    size_t n_ckpt       = 0;   // checkpoints shared with the cache entry
-    size_t n_ckpt_bytes = 0;
-
-    double t_scan_ms    = 0.0; // common prefix search over cached prompts
-    size_t n_scanned    = 0;
-    double t_set_tgt_ms = 0.0; // target state, host to device
-    double t_set_dft_ms = 0.0; // draft state, host to device
-    size_t n_set_tgt    = 0;
-    size_t n_set_dft    = 0;
-
-    double t_update_ms  = 0.0; // eviction after the update
-};
-
-struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
-
-    std::list<server_prompt_cache_state> states;
-
-    // in bytes, 0 = no limit
-    size_t limit_size = 0;
-
-    // in tokens, 0 = no limit
-    size_t limit_tokens = 0;
-
-    size_t size() const;
-
-    size_t n_tokens() const;
-
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
-
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-              server_prompt_cache_timings * tm = nullptr);
-
-    void update();
 };
 
 // used exclusively by router mode
