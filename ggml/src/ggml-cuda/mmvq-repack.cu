@@ -372,7 +372,18 @@ static __global__ void mul_mat_vec_q_repack(const mmvq_repack_args a) {
     if (a.ids) {
         col_dst    = blockIdx.z;
         sample_dst = 0;
-        channel_x  = __builtin_amdgcn_readfirstlane(a.ids[channel_dst + col_dst*a.ids_stride]);
+        const int32_t id = __builtin_amdgcn_readfirstlane(a.ids[channel_dst + col_dst*a.ids_stride]);
+        if (id < 0) {
+            if (kzi == 0 && w == 0 && lane < r) {
+                float * dst = a.dst + sample_dst*a.stride_sample_dst + channel_dst*a.stride_channel_dst + col_dst*a.stride_col_dst + s0 + lane;
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    dst[j*a.stride_col_dst] = 0.0f;
+                }
+            }
+            return;
+        }
+        channel_x  = id;
         channel_y  = fastmodulo(channel_dst, a.nchannels_y);
     } else {
         col_dst    = 0;

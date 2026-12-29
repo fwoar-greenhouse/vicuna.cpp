@@ -483,7 +483,7 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -492,7 +492,7 @@ static __global__ void flash_attn_mask_to_KV_max(
     const int sequence = blockIdx.y;
     const int jt       = blockIdx.x;
 
-    mask += sequence*s33 + jt*ncols1*s31;
+    mask += fastmodulo(sequence, ne33)*s33 + jt*ncols1*s31;
 
     __shared__ int buf_iw[WARP_SIZE];
     if (tid < WARP_SIZE) {
@@ -616,7 +616,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -727,7 +727,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
 }
 
 template<int D> // D == head size
@@ -778,15 +778,22 @@ static __global__ void flash_attn_combine_results(
 
     float VKQ_numerator   = 0.0f;
     float VKQ_denominator = 0.0f;
+    // compute the scales once in shared memory, the unrolled loop then needs few registers and keeps occupancy
+    __syncthreads();
+    for (int l = tid; l < parallel_blocks; l += D) {
+        meta[l].x = isfinite(kqmax) ? expf(meta[l].x - kqmax) : 0.0f;
+    }
+    __syncthreads();
+#pragma unroll 4
+    for (int l = 0; l < parallel_blocks; ++l) {
+        VKQ_denominator += meta[l].x * meta[l].y;
+    }
 #pragma unroll 8
     for (int l = 0; l < parallel_blocks; ++l) {
-        const float KQ_max_scale = expf(meta[l].x - kqmax);
-
-        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
-        VKQ_denominator += KQ_max_scale * meta[l].y;
+        VKQ_numerator += meta[l].x * VKQ_parts[(int64_t) l*D + tid];
     }
 
-    dst[tid] = VKQ_numerator / VKQ_denominator;
+    dst[tid] = VKQ_denominator > 0.0f ? VKQ_numerator / VKQ_denominator : 0.0f;
 }
 
 template <int DV, int ncols1, int ncols2>
@@ -887,7 +894,7 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
         CUDA_CHECK(cudaGetLastError());
     }
 

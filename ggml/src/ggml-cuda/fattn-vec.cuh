@@ -524,7 +524,7 @@ static __global__ void flash_attn_ext_vec(
         }
         float4 tmp = *(const float4 *) &VKQ_s[jc_w][k];
         if (gridDim.y == 1) {
-            const float KQ_sum_inv = 1.0f/KQ_meta_s[1][jc_w];
+            const float KQ_sum_inv = KQ_meta_s[1][jc_w] > 0.0f ? 1.0f/KQ_meta_s[1][jc_w] : 0.0f;
             tmp.x *= KQ_sum_inv;
             tmp.y *= KQ_sum_inv;
             tmp.z *= KQ_sum_inv;

@@ -326,6 +326,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
 
+    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
 
@@ -382,7 +384,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != K->ne[0]) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (!gqa_opt_applies) {
+            if (!gqa_opt_applies || gqa_ratio % 2 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
@@ -390,7 +392,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != 512) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (!gqa_opt_applies) {
+            if (!gqa_opt_applies || gqa_ratio % 4 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
@@ -406,8 +408,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // no kernel reads K/V through kv_rows
-    if (dst->src[5]) {
+    // no kernel reads K/V through kv_rows or bias/indexed bias
+    if (dst->src[5] || dst->src[6] || dst->src[7]) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -442,6 +444,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     if (ggml_cuda_flash_attn_ext_cdna_supported(dst)) {
         return BEST_FATTN_KERNEL_CDNA;
+    }
+
+    // the MMA kernel for DKQ=576 (MLA) reads V from the K data, a separate V needs the tile kernel
+    if (K->ne[0] == 576 && !V_is_K_view) {
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // The MMA kernel converts quantized K/V while loading tiles, the tile kernel would need a converted copy of all of K/V:

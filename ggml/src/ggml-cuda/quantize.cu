@@ -112,7 +112,8 @@ static __global__ void quantize_mmq_q8_1(
     }
 
     const float d_inv = 127.0f / amax;
-    char4 q;
+    struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
+    mmq_i8x4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
@@ -133,8 +134,7 @@ static __global__ void quantize_mmq_q8_1(
         }
 
         // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
-        char4 * yqs4 = (char4 *) y[ib].qs;
-        yqs4[iqs/4] = q;
+        ggml_cuda_memcpy_1<4>(y[ib].qs + iqs, &q);
 
         if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
             if (iqs % 16 == 0 && iqs < 96) {
